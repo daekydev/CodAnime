@@ -47,22 +47,50 @@ Masaüstü kurulum dosyaları sürüm sayfasındadır. İşletim sisteminize uyg
 
 ### iOS
 
-iOS için IPA dosyası sağlanır. Kurulum için TestFlight veya imzalı IPA yükleme yöntemi gerekir.
+iOS için sağlanan IPA dosyası **imzasızdır** (unsigned). Apple Developer hesabı olmadan da kurulabilir; ancak kurulum için aşağıdaki yöntemlerden biri gerekir. Paket kimliği: `net.codanime.app`. Kurulum sonrası uygulama 7 gün içinde yeniden imzalanmalıdır (ücretsiz Apple ID ile).
 
-## İlk açılış
+#### Yöntem 1 — Sideloadly (Windows / macOS, en kolay)
 
-1. Uygulamayı açın.
-2. Takip etmek istediğiniz animeleri ekleyin.
-3. Bir bölüm açın; video uygulama içinde oynatılır.
+1. Bilgisayarınıza [Sideloadly](https://sideloadly.io) indirin ve kurun.
+2. iPhone'u USB ile bilgisayara bağlayın; iTunes/Finder'ın cihazı görmesini sağlayın.
+3. Sideloadly'yi açın, IPA dosyasını sürükleyip bırakın.
+4. Apple ID'nizi girin (ücretsiz hesap yeterlidir). Apple ID iki faktörlü doğrulama isteyebilir.
+5. "Start" düğmesine basın; uygulama cihaza kurulur.
+6. iPhone'da **Ayarlar → Genel → VPN ve Cihaz Yönetimi** (veya "Cihaz Yönetimi") bölümüne gidin, Apple ID'nizi güvenilir olarak işaretleyin.
+7. 7 gün sonra uygulama açılmaz; aynı IPA'yı aynı Apple ID ile yeniden Sideloadly'den kurun (veriler korunur).
+
+#### Yöntem 2 — AltStore / AltServer (Mac veya Windows)
+
+1. [AltServer](https://altstore.io) indirin ve bilgisayara kurun.
+2. AltStore uygulamasını iPhone'a yükleyin (AltServer menüsünden "Install AltStore").
+3. IPA dosyasını AirDrop veya iCloud ile telefona gönderin.
+4. AltStore uygulamasında "+" düğmesine dokunun ve IPA'yı seçin.
+5. Apple ID ile giriş yapın; kurulum tamamlanır.
+6. Uygulamayı 7 günde bir AltStore içinden "Refresh All" ile yenileyin (aynı Wi-Fi'da AltServer açık olmalıdır).
+
+#### Yöntem 3 — TrollStore (iOS 14 – 16.6.1 / 17.0, kalıcı imza)
+
+1. Cihazınızın iOS sürümü TrollStore tarafından destekleniyorsa TrollStore'u kurun.
+2. IPA dosyasını TrollStore ile açın; uygulama kalıcı olarak imzalanır, 7 günlük yenileme gerekmez.
+
+#### Yöntem 4 — ESign / GBox / Scarlet (cihaz üzerinde)
+
+1. ESign/GBox/Scarlet gibi bir imzalama uygulamasını kurun.
+2. IPA dosyasını uygulamaya içe aktarın.
+3. Bir sertifika (ücretsiz veya ücretli) seçip imzalayın, ardından "Install" ile kurun.
+
+**Not:** Ücretsiz Apple ID ile imzalanan uygulamalar 7 günde bir yenilenmelidir. Ücretli Apple Developer hesabı (99 USD/yıl) ile 1 yıl geçerli imza yapılabilir. İmzasız IPA doğrudan App Store'a yüklenemez; App Store yayını için Apple Developer hesabı ve imzalı build gerekir.
 
 ## Sorun giderme
 
 - **Video açılmıyor:** İnternet bağlantısını kontrol edin. Gerekirse ayarlardan önbelleği temizleyin.
 - **Uygulama açılmıyor:** Cihazınızın mimarisine uygun APK'yı seçtiğinizden emin olun.
 - **Güncelleme kurulmuyor:** Aynı imzalı sürüm gereklidir. Farklı kaynaktan indirilen APK'lar birbirinin üzerine kurulamaz.
+- **Harici bir sorun:** issues yazan kısımdan bize sorunlarınızı iletebilirsiniz.
 
 ## Bağlantılar
 
 - Web sitesi: https://codanime.net
 - Uygulama bağlantısı örneği: `codanime://watch?anime=195604&ep=1`
+- Instagram sayfası: https://instagram.com/codanimenet
 
