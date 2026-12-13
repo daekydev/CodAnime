@@ -10,6 +10,8 @@ CodAnime, Türkçe anime izleme uygulamasıdır. Reklamsız, hızlı ve modern b
 - 4K Upscale 60/90/120/144 FPS FRAME GEN Teknolojisi ile yeni nesil bir video deneyimi
 - HLS video oynatıcı, kalite seçimi ve otomatik bölüm geçişi
 - Altyazı ve ses seçimi
+- Video/renk filtreleri
+- Ses filtreleri(canlı ekolayzer)
 - İntro/Outro atlaması (auto-skip)
 - Takip listesi ve son yayınlanan bölümler bildirimi
 - İzleme geçmişi ve "izlemeye devam et"
