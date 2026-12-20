@@ -88,6 +88,22 @@ iOS için sağlanan IPA dosyası **imzasızdır** (unsigned). Apple Developer he
 - **Güncelleme kurulmuyor:** Aynı imzalı sürüm gereklidir. Farklı kaynaktan indirilen APK'lar birbirinin üzerine kurulamaz.
 - **Harici bir sorun:** issues yazan kısımdan bize sorunlarınızı iletebilirsiniz.
 
+## Proxy kurulum
+- Öncelikle [Cloudflare](https://cloudflare.com) adresine google veya harici bir şekilde giriş yapın daha sonda aşağıdaki butona basın
+[![Cloudflare kurulum](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/daekydev/codanime)
+
+- Adımlarda ilerleyin tamamen bittiğinde sağ üstte görünen x.workers.dev isimli bağlantıyı kopyalayın
+
+- daha sonra uygulamaya girin
+
+## Uygulamada etkinleştirme
+CodAnime'de Ayarlar sayfasını aç.
+Video proxy (takılma önleme) bölümüne git.
+Video çok mu donuyor? Proxy kullan anahtarını aç.
+Worker adresini yapıştır, örneğin: https://kitsune-hls-proxy.senin-alt-alanin.workers.dev
+Ayar hemen geçerli olur; sonraki video istekleri bu Worker üzerinden gider.
+Anahtar kapalıysa veya adres boşsa uygulama proxy kullanmaz ve normal (doğrudan) oynatmaya döner.
+
 ## Bağlantılar
 
 - Web sitesi: https://codanime.net
