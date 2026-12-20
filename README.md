@@ -100,7 +100,7 @@ iOS için sağlanan IPA dosyası **imzasızdır** (unsigned). Apple Developer he
 CodAnime'de Ayarlar sayfasını aç.
 Video proxy (takılma önleme) bölümüne git.
 Video çok mu donuyor? Proxy kullan anahtarını aç.
-Worker adresini yapıştır, örneğin: https://kitsune-hls-proxy.senin-alt-alanin.workers.dev
+Worker adresini yapıştır, örneğin: https://worker-proxy.senin-alt-alanin.workers.dev
 Ayar hemen geçerli olur; sonraki video istekleri bu Worker üzerinden gider.
 Anahtar kapalıysa veya adres boşsa uygulama proxy kullanmaz ve normal (doğrudan) oynatmaya döner.
 
