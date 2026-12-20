@@ -1,0 +1,491 @@
+/**
+ * CodAnime HLS proxy for Cloudflare Workers (free plan).
+ *
+ * Serves the same contract as `src/lib/hls-proxy.ts`:
+ *   /proxy?url=<target>&referer=<ref>&headers=<json>&playlist_key=<key>
+ *
+ * Why: on the Workers free plan egress is not billed and edge caching is
+ * included, so video segments stop consuming the app host's bandwidth quota.
+ * Segment responses are cached at the edge, so re-watching costs nothing.
+ */
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "*",
+  "Access-Control-Allow-Private-Network": "true",
+};
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const TEST_PAGE_HTML = [
+  '<!doctype html><html lang="tr"><head><meta charset="utf-8">',
+  '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  '<title>CodAnime HLS Proxy</title>',
+  '<style>body{font:15px/1.5 system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 16px;background:#0b0b0f;color:#e8e8ef}',
+  'h1{font-size:20px}input{width:100%;padding:10px;border-radius:8px;border:1px solid #333;background:#15151c;color:#e8e8ef}',
+  'button{margin-top:10px;padding:10px 18px;border-radius:8px;border:0;background:#2f6fed;color:#fff;font-weight:600}',
+  'pre{white-space:pre-wrap;word-break:break-all;background:#15151c;padding:12px;border-radius:8px;max-height:340px;overflow:auto}',
+  '.ok{color:#43d17a}.err{color:#ff6b6b}</style></head><body>',
+  '<h1>CodAnime HLS Proxy — çalışıyor</h1>',
+  '<p>Bir m3u8 adresi yapıştır, proxy üzerinden okuyabildiğini gör.</p>',
+  '<input id="u" placeholder="https://.../master.m3u8" value="https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8">',
+  '<input id="r" placeholder="Referer (opsiyonel)" style="margin-top:8px">',
+  '<button onclick="run()">Test et</button><p id="s"></p><pre id="o"></pre>',
+  '<script>',
+  'async function run(){var u=document.getElementById("u").value.trim();',
+  'var r=document.getElementById("r").value.trim();var o=document.getElementById("o");var s=document.getElementById("s");',
+  's.textContent="Yükleniyor...";s.className="";o.textContent="";',
+  'var q="/proxy?url="+encodeURIComponent(u)+(r?"&referer="+encodeURIComponent(r):"");',
+  'try{var t0=performance.now();var res=await fetch(q);var body=await res.text();var ms=Math.round(performance.now()-t0);',
+  'if(res.ok&&body.indexOf("#EXTM3U")===0){s.textContent="BAŞARILI ("+res.status+", "+ms+" ms) — manifest okundu ve proxy\'lendi.";s.className="ok";}',
+  'else{s.textContent="BAŞARISIZ ("+res.status+") — "+ms+" ms";s.className="err";}',
+  'o.textContent=body.slice(0,1500);}catch(e){s.textContent="HATA: "+e.message;s.className="err";}}',
+  '</script></body></html>',
+].join("\n");
+
+const MANIFEST_CACHE_SECONDS = 60;
+const SEGMENT_CACHE_SECONDS = 7 * 24 * 60 * 60;
+const MANIFEST_TYPE = "application/vnd.apple.mpegurl";
+
+const FLIX_IMAGE_SEGMENT_XOR_KEY = new Uint8Array([
+  157, 42, 241, 71, 179, 142, 92, 112, 166, 25, 228, 59, 216, 98, 15, 197,
+]);
+
+function base64ToBytes(value) {
+  const normalized = value.replace(/\s+/g, "");
+  const binary = atob(normalized);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function bytesToUtf8(bytes) {
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+function decryptFlixManifest(rawBuffer, playlistKey) {
+  const trimmed = bytesToUtf8(rawBuffer).trim();
+  if (trimmed.startsWith("#EXTM3U") || !playlistKey) return trimmed;
+
+  try {
+    const key = base64ToBytes(playlistKey);
+    const payload = base64ToBytes(trimmed);
+    const out = new Uint8Array(payload.length);
+    for (let i = 0; i < payload.length; i += 1) {
+      out[i] = payload[i] ^ key[i % key.length];
+    }
+    const text = bytesToUtf8(out).trim();
+    if (text.startsWith("#EXTM3U")) return text;
+  } catch {
+    // Fall back to the raw body when decryption fails.
+  }
+  return trimmed;
+}
+
+function unwrapFlixImageSegment(rawBuffer) {
+  const bytes = new Uint8Array(rawBuffer);
+  let offset = 0;
+  let needsXor = false;
+
+  const isWebp =
+    bytes.length > 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50;
+
+  const isPng =
+    bytes.length > 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a;
+
+  if (isWebp) {
+    offset = 12;
+    needsXor = bytes[offset] !== 0x47;
+  } else if (isPng) {
+    offset = 8;
+    needsXor = bytes[offset] !== 0x47;
+  }
+
+  if (!offset) return { body: bytes, unwrapped: false };
+
+  const out = bytes.slice(offset);
+  if (needsXor) {
+    for (let i = 0; i < out.length; i += 1) {
+      out[i] ^= FLIX_IMAGE_SEGMENT_XOR_KEY[i % FLIX_IMAGE_SEGMENT_XOR_KEY.length];
+    }
+  }
+  return { body: out, unwrapped: true };
+}
+
+function contentLength(body) {
+  return body ? String(body.byteLength) : undefined;
+}
+
+function matchesSignature(bytes, signature, offset = 0) {
+  if (bytes.length < offset + signature.length) return false;
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[offset + i] !== signature[i]) return false;
+  }
+  return true;
+}
+
+// Baytlardan gerçek medya tipini çıkarır; sağlayıcının başlığına güvenilmez.
+function resolveMediaContentType(body, urlWithoutQuery, upstreamContentType, unwrapped) {
+  const lowerUrl = urlWithoutQuery.toLowerCase();
+  if (lowerUrl.endsWith(".ogg") || lowerUrl.endsWith(".oga")) return "audio/ogg";
+  if (lowerUrl.endsWith(".vtt")) return "text/vtt; charset=utf-8";
+  if (lowerUrl.endsWith(".srt")) return "text/plain; charset=utf-8";
+  if (lowerUrl.endsWith(".ass") || lowerUrl.endsWith(".ssa")) {
+    return "text/x-ssa; charset=utf-8";
+  }
+  // #EXTM3U
+  if (matchesSignature(body, [0x23, 0x45, 0x58, 0x54, 0x4d, 0x33, 0x55])) {
+    return MANIFEST_TYPE;
+  }
+  // MPEG-TS paket senkron baytı.
+  if (body.length > 0 && body[0] === 0x47) return "video/mp2t";
+  // fMP4/MP4: 4. bayttan itibaren "ftyp".
+  if (matchesSignature(body, [0x66, 0x74, 0x79, 0x70], 4)) return "video/mp4";
+  // WebM/Matroska EBML imzası.
+  if (matchesSignature(body, [0x1a, 0x45, 0xdf, 0xa3])) return "video/webm";
+  if (upstreamContentType.startsWith("video/") || upstreamContentType.startsWith("audio/")) {
+    return upstreamContentType;
+  }
+  if (unwrapped || lowerUrl.endsWith(".ts")) return "video/mp2t";
+  return "application/octet-stream";
+}
+
+function buildProxyPath(requestUrl) {
+  const { pathname } = new URL(requestUrl);
+  return pathname && pathname !== "/" ? pathname : "/proxy";
+}
+
+function rewriteManifest(manifestText, options) {
+  const { targetUrl, referer, headersParam, playlistKey, proxyPath } = options;
+  const urlWithoutQuery = targetUrl.split("?")[0];
+  const origin = new URL(targetUrl).origin;
+  const baseUrl = urlWithoutQuery.substring(0, urlWithoutQuery.lastIndexOf("/") + 1);
+
+  const buildProxyUrl = (absoluteUrl, includePlaylistKey) => {
+    const params = new URLSearchParams();
+    params.set("url", absoluteUrl);
+    if (referer) params.set("referer", referer);
+    if (headersParam) params.set("headers", headersParam);
+    if (includePlaylistKey && playlistKey) params.set("playlist_key", playlistKey);
+    return `${proxyPath}?${params.toString()}`;
+  };
+
+  return manifestText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) {
+        if (
+          trimmed.startsWith("#EXT-X-KEY:") ||
+          trimmed.startsWith("#EXT-X-MAP:") ||
+          trimmed.startsWith("#EXT-X-MEDIA:")
+        ) {
+          return trimmed.replace(/URI="([^"]+)"/g, (_match, uriStr) => {
+            const absoluteUri = uriStr.startsWith("http")
+              ? uriStr
+              : new URL(uriStr, baseUrl).toString();
+            const isChildManifest =
+              absoluteUri.split("?")[0].endsWith(".m3u8") ||
+              trimmed.startsWith("#EXT-X-MEDIA:");
+            return `URI="${buildProxyUrl(absoluteUri, isChildManifest)}"`;
+          });
+        }
+        return line;
+      }
+
+      let segmentUrl = trimmed;
+      if (!segmentUrl.startsWith("http://") && !segmentUrl.startsWith("https://")) {
+        segmentUrl = segmentUrl.startsWith("/")
+          ? `${origin}${segmentUrl}`
+          : new URL(segmentUrl, baseUrl).toString();
+      }
+
+      const isChildPlaylist =
+        segmentUrl.split("?")[0].endsWith(".m3u8") ||
+        manifestText.includes("#EXT-X-STREAM-INF");
+      return buildProxyUrl(segmentUrl, isChildPlaylist);
+    })
+    .join("\n");
+}
+
+function cacheKeyRequest(request, targetUrl, referer, headersParam, playlistKey) {
+  const keyUrl = new URL("/__proxy-cache", request.url);
+  keyUrl.searchParams.set("url", targetUrl);
+  if (referer) keyUrl.searchParams.set("referer", referer);
+  if (headersParam) keyUrl.searchParams.set("headers", headersParam);
+  if (playlistKey) keyUrl.searchParams.set("playlist_key", playlistKey);
+  return new Request(keyUrl.toString(), { method: "GET" });
+}
+
+async function fetchUpstream(targetUrl, referer, refererOrigin, customHeaders, extraHeaders) {
+  const baseHeaders = {
+    "User-Agent": BROWSER_UA,
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    ...customHeaders,
+    ...extraHeaders,
+  };
+
+  const targetOrigin = new URL(targetUrl).origin;
+
+  // Sunucular başlığa duyarlı: doğru Referer 403'ü engellerken, yabancı bir
+  // Origin (ör. reanime.cz → flixcloud.cc) 403'e yol açabilir. Sırayla üç
+  // başlık kümesi denenir ve ilk başarılı yanıt döndürülür.
+  const attempts = [
+    {
+      ...baseHeaders,
+      Referer: referer,
+      Origin: customHeaders.Origin || customHeaders.origin || refererOrigin,
+    },
+    { ...baseHeaders },
+    { ...baseHeaders, Referer: `${targetOrigin}/`, Origin: targetOrigin },
+  ];
+
+  let response = null;
+  for (const headers of attempts) {
+    const attempt = await fetch(targetUrl, { headers, redirect: "follow" });
+    response = attempt;
+    if (attempt.ok || (attempt.status !== 403 && attempt.status !== 404)) {
+      return attempt;
+    }
+    if (attempt.body) {
+      try {
+        await attempt.body.cancel();
+      } catch {
+        /* yoksay */
+      }
+    }
+  }
+  return response;
+}
+
+export default {
+  async fetch(request, _env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    if (request.method !== "GET") {
+      return new Response("Method not allowed", { status: 405, headers: CORS_HEADERS });
+    }
+
+    const requestUrl = new URL(request.url);
+    const searchParams = requestUrl.searchParams;
+    const targetUrl = searchParams.get("url") || "";
+
+    let parsedTarget;
+    try {
+      parsedTarget = new URL(targetUrl);
+    } catch {
+      return new Response("Invalid url parameter", { status: 400, headers: CORS_HEADERS });
+    }
+    if (parsedTarget.protocol !== "http:" && parsedTarget.protocol !== "https:") {
+      return new Response("Only http/https urls are allowed", { status: 400, headers: CORS_HEADERS });
+    }
+    const refererParam = searchParams.get("referer") || "";
+    const headersParam = searchParams.get("headers") || "";
+    const playlistKey = searchParams.get("playlist_key") || "";
+
+    if (!targetUrl) {
+      return new Response(TEST_PAGE_HTML, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+
+    let customHeaders = {};
+    if (headersParam) {
+      try {
+        const parsed = JSON.parse(headersParam);
+        if (parsed && typeof parsed === "object") customHeaders = parsed;
+      } catch {
+        // Ignore malformed headers JSON.
+      }
+    }
+
+    const targetOrigin = new URL(targetUrl).origin;
+    let referer =
+      refererParam || customHeaders.Referer || customHeaders.referer || "";
+    if (
+      !referer ||
+      referer.includes("localhost") ||
+      referer.includes("127.0.0.1") ||
+      referer.includes("0.0.0.0")
+    ) {
+      referer = `${targetOrigin}/`;
+    }
+
+    let refererOrigin = targetOrigin;
+    try {
+      refererOrigin = new URL(referer).origin;
+    } catch {
+      refererOrigin = targetOrigin;
+    }
+
+    const cache = caches.default;
+    const cacheKey = cacheKeyRequest(request, targetUrl, referer, headersParam, playlistKey);
+    const rangeHeader = request.headers.get("range");
+
+    // Range requests (fMP4 init segments) bypass the edge cache.
+    if (!rangeHeader) {
+      const cached = await cache.match(cacheKey);
+      if (cached) return cached;
+    }
+
+    const urlWithoutQuery = targetUrl.split("?")[0];
+
+    let upstream;
+    try {
+      upstream = await fetchUpstream(
+        targetUrl,
+        referer,
+        refererOrigin,
+        customHeaders,
+        rangeHeader ? { Range: rangeHeader } : {},
+      );
+    } catch (error) {
+      return new Response(`Proxy upstream error: ${error?.message || "Unknown"}`, {
+        status: 502,
+        headers: CORS_HEADERS,
+      });
+    }
+
+    if (!upstream.ok) {
+      return new Response(
+        `Proxy target returned status: ${upstream.status} ${upstream.statusText}`,
+        { status: upstream.status, headers: CORS_HEADERS },
+      );
+    }
+
+    const contentType = (upstream.headers.get("content-type") || "").toLowerCase();
+
+    const isM3u8Candidate =
+      Boolean(playlistKey) ||
+      urlWithoutQuery.endsWith(".m3u8") ||
+      contentType.includes("mpegurl") ||
+      contentType.includes("x-mpegurl") ||
+      contentType.includes("vnd.apple.mpegurl");
+
+    // Manifests are small: read, rewrite child URLs through this Worker, cache briefly.
+    if (isM3u8Candidate && upstream.status !== 206) {
+      const manifestText = decryptFlixManifest(
+        new Uint8Array(await upstream.arrayBuffer()),
+        playlistKey || undefined,
+      );
+
+      if (manifestText.startsWith("#EXTM3U") || urlWithoutQuery.endsWith(".m3u8")) {
+        const rewritten = rewriteManifest(manifestText, {
+          targetUrl,
+          referer,
+          headersParam,
+          playlistKey,
+          proxyPath: buildProxyPath(request.url),
+        });
+
+        const response = new Response(rewritten, {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            "Content-Type": MANIFEST_TYPE,
+            "Cache-Control": `public, max-age=${MANIFEST_CACHE_SECONDS}`,
+          },
+        });
+        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        return response;
+      }
+    }
+
+    // Video/media: hand the upstream stream straight through (no buffering).
+    const passthroughHeaders = {
+      ...CORS_HEADERS,
+      "Content-Type": contentType || "application/octet-stream",
+      "Cache-Control": "no-store",
+    };
+    const acceptRanges = upstream.headers.get("accept-ranges");
+    if (acceptRanges) passthroughHeaders["Accept-Ranges"] = acceptRanges;
+    const contentRange = upstream.headers.get("content-range");
+    if (contentRange) passthroughHeaders["Content-Range"] = contentRange;
+
+    if (upstream.status === 206) {
+      const partial = upstream.headers.get("content-length");
+      if (partial) passthroughHeaders["Content-Length"] = partial;
+      return new Response(upstream.body, { status: 206, headers: passthroughHeaders });
+    }
+
+    const lowerUrl = urlWithoutQuery.toLowerCase();
+    // Normal medya segmentleri (.ts/.mp4/.m4s/...) için tüm gövdeyi belleğe
+    // almadan doğrudan akıt: bu, ilk bayt gecikmesini (TTFB) düşürür ve
+    // oynatma takılmasını azaltır. Sadece flix görüntü-konteyner segmentleri
+    // (.webp/.png) için tamponlayıp açıyoruz.
+    const isImageWrapped =
+      lowerUrl.endsWith(".webp") ||
+      lowerUrl.endsWith(".png") ||
+      lowerUrl.endsWith(".jpg") ||
+      lowerUrl.endsWith(".jpeg");
+
+    if (!isImageWrapped) {
+      const passthroughHeaders2 = {
+        ...CORS_HEADERS,
+        "Content-Type": contentType || "application/octet-stream",
+        "Cache-Control": `public, max-age=${SEGMENT_CACHE_SECONDS}, immutable`,
+      };
+      const acceptRanges2 = upstream.headers.get("accept-ranges");
+      if (acceptRanges2) passthroughHeaders2["Accept-Ranges"] = acceptRanges2;
+      const contentRange2 = upstream.headers.get("content-range");
+      if (contentRange2) passthroughHeaders2["Content-Range"] = contentRange2;
+      const contentLength2 = upstream.headers.get("content-length");
+      if (contentLength2) passthroughHeaders2["Content-Length"] = contentLength2;
+
+      const streamed = new Response(upstream.body, {
+        status: 200,
+        headers: passthroughHeaders2,
+      });
+      // Kenar önbelleğine akışı kaydet (clone ile).
+      ctx.waitUntil(cache.put(cacheKey, streamed.clone()));
+      return streamed;
+    }
+
+    // Sağlayıcılar segmentleri .webp/.png konteynerine sarıyor ve sık sık
+    // yanlış Content-Type (ör. text/vnd.trolltech.linguist) dönüyor. Bu yüzden
+    // içerik tipini başlığa değil, gelen baytların kendisine göre belirliyoruz.
+    const rawBuffer = new Uint8Array(await upstream.arrayBuffer());
+    const { body, unwrapped } = unwrapFlixImageSegment(rawBuffer);
+    const finalContentType = resolveMediaContentType(
+      body,
+      urlWithoutQuery,
+      contentType,
+      unwrapped,
+    );
+
+    const response = new Response(body, {
+      status: 200,
+      headers: {
+        ...CORS_HEADERS,
+        "Content-Type": finalContentType,
+        "Cache-Control": `public, max-age=${SEGMENT_CACHE_SECONDS}, immutable`,
+        "Content-Length": contentLength(body),
+      },
+    });
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    return response;
+  },
+};
