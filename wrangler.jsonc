@@ -1,9 +1,34 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "CodAnime",
-  "main": "worker.js",
+  "name": "codanime-d1",
+  "main": "codanime-worker.js",
   "compatibility_date": "2026-12-01",
   "observability": {
     "enabled": true
-  }
+  },
+  // D1 veritabanı bağı. Cloudflare panelinde oluşturduğun veritabanının
+  // adını ve kimliğini (database_id) buraya yaz. Panelden bağladıysan
+  // değişken adının "DB" olduğundan emin ol.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "codanime",
+      "database_id": "BURAYA_D1_DATABASE_ID_YAZ"
+    }
+  ],
+  // Ortak izleme odaları ve sesli sohbet sinyalleşmesi için Durable Object.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PARTY_ROOM",
+        "class_name": "PartyRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PartyRoom"]
+    }
+  ]
 }
