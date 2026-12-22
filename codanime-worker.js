@@ -1,18 +1,3 @@
-/**
- * CodAnime birleşik Cloudflare Worker.
- *
- * Tek dosya, dört iş:
- *   1) /proxy       HLS video proxy + kenar önbelleği (reklamsız, bant genişliği sınırsız)
- *   2) /room        Ortak izleme WebSocket odaları (10 kişiye kadar) + sesli sohbet sinyalleşmesi
- *   3) /transfer    Cihaz A -> Cihaz B uçtan uca şifreli, kısa ömürlü aktarım kutusu (D1)
- *   4) /health      Durum kontrolü
- *
- * Bağlar (Cloudflare panelinde Worker > Settings > Bindings):
- *   - D1 veritabanı bağı:   değişken adı  DB   (tablo: transfers)
- *   - Durable Object bağı:  sınıf adı PartyRoom, değişken adı PARTY_ROOM
- *
- * wrangler.jsonc ile ya da panelden deploy edilebilir. Kayıt yok, şifre yok.
- */
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -34,7 +19,7 @@ const TEST_PAGE_HTML = [
   "pre{white-space:pre-wrap;word-break:break-all;background:#15151c;padding:12px;border-radius:8px;max-height:340px;overflow:auto}",
   ".ok{color:#43d17a}.err{color:#ff6b6b}</style></head><body>",
   "<h1>CodAnime Worker — çalışıyor</h1>",
-  "<p>Bu adres hem video proxy, hem ortak izleme (10 kişi + sesli sohbet), hem de cihazlar arası şifreli aktarım için kullanılır.</p>",
+  "<p>Bu adres video proxy ve ortak izleme (10 kişi + sesli sohbet) için kullanılır.</p>",
   "<p>Video proxy testi:</p>",
   '<input id="u" placeholder="https://.../master.m3u8" value="https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8">',
   '<input id="r" placeholder="Referer (opsiyonel)" style="margin-top:8px">',
@@ -51,9 +36,6 @@ const TEST_PAGE_HTML = [
   "</script></body></html>",
 ].join("\n");
 
-/* ------------------------------------------------------------------ */
-/* 1) HLS PROXY                                                       */
-/* ------------------------------------------------------------------ */
 
 const MANIFEST_CACHE_SECONDS = 60;
 const SEGMENT_CACHE_SECONDS = 7 * 24 * 60 * 60;
@@ -438,9 +420,6 @@ async function handleProxy(request, ctx) {
   return response;
 }
 
-/* ------------------------------------------------------------------ */
-/* 2) CIHAZLAR ARASI AKTARIM (D1)                                     */
-/* ------------------------------------------------------------------ */
 
 const TRANSFER_TTL_MS = 15 * 60 * 1000; // 15 dakika
 const TRANSFER_MAX_BYTES = 1_600_000; // D1 satır sınırının altında güvenli sınır
@@ -471,7 +450,7 @@ async function ensureTransferTable(db) {
 async function handleTransfer(request, env) {
   const db = env.DB;
   if (!db) {
-    return jsonResponse({ error: "D1 bağı (DB) tanımlı değil." }, 500);
+    return jsonResponse({ error: "Aktarım bu Worker'da kapalı. Hızlı aktarım d1.codanime.net üzerinden yapılır." }, 404);
   }
   const url = new URL(request.url);
   const idParam = url.pathname.replace(/^\/transfer\/?/, "").trim();
@@ -506,7 +485,7 @@ async function handleTransfer(request, env) {
         .prepare("INSERT INTO transfers (id, payload, created_at, expires_at) VALUES (?, ?, ?, ?)")
         .bind(id, payload, now, now + TRANSFER_TTL_MS)
         .run();
-      // Eski kayıtları fırsat buldukça temizle.
+      
       await db.prepare("DELETE FROM transfers WHERE expires_at < ?").bind(now).run();
 
       return jsonResponse({
@@ -528,7 +507,7 @@ async function handleTransfer(request, env) {
         await db.prepare("DELETE FROM transfers WHERE id = ?").bind(id).run();
         return jsonResponse({ error: "Kodun süresi doldu." }, 410);
       }
-      // Tek kullanımlık: ilk indirmede silinir.
+
       await db.prepare("DELETE FROM transfers WHERE id = ?").bind(id).run();
       return jsonResponse({ payload: row.payload });
     }
@@ -544,365 +523,3 @@ async function handleTransfer(request, env) {
   }
 }
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      ...CORS_HEADERS,
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    },
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* 3) ORTAK İZLEME + SESLİ SOHBET (Durable Object)                    */
-/* ------------------------------------------------------------------ */
-
-const MAX_MESSAGES = 100;
-const MESSAGE_MAX_LENGTH = 500;
-const MEMBER_TTL_MS = 120_000;
-const MAX_MEMBERS = 10;
-const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-
-function makeRoomCode() {
-  let code = "";
-  for (let index = 0; index < 6; index += 1) {
-    code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
-  }
-  return code;
-}
-
-function serializeRoom(room) {
-  const now = Date.now();
-  const members = Object.entries(room.members)
-    .filter(([, member]) => now - member.lastSeen <= MEMBER_TTL_MS)
-    .map(([id, member]) => ({
-      id,
-      username: member.username,
-      avatar: "",
-      isHost: id === room.hostId,
-      lastSeen: member.lastSeen,
-      micOn: Boolean(member.micOn),
-    }))
-    .sort((a, b) => Number(b.isHost) - Number(a.isHost));
-  return {
-    code: room.code,
-    hostId: room.hostId,
-    hostName: room.members[room.hostId]?.username || "Oda sahibi",
-    animeId: room.info.animeId || "",
-    animeTitle: room.info.animeTitle || "",
-    animeImage: room.info.animeImage || "",
-    episodeId: room.info.episodeId || "",
-    episodeNumber: room.info.episodeNumber || "",
-    episodeLabel: room.info.episodeLabel || "",
-    subOrDub: room.info.subOrDub || "sub",
-    maxMembers: room.maxMembers,
-    plan: "plus",
-    playback: room.playback,
-    members,
-    messages: room.messages.slice(-MAX_MESSAGES),
-    createdAt: room.createdAt,
-  };
-}
-
-export class PartyRoom {
-  constructor(state) {
-    this.state = state;
-    this.rooms = new Map();
-    this.sockets = new Set();
-    this.state.blockConcurrencyWhile(async () => {
-      const stored = await this.state.storage.get("rooms");
-      if (stored) this.rooms = new Map(Object.entries(stored));
-    });
-  }
-
-  async persist() {
-    const plain = {};
-    for (const [code, room] of this.rooms) plain[code] = room;
-    await this.state.storage.put("rooms", plain);
-  }
-
-  broadcast(code) {
-    const room = this.rooms.get(code);
-    if (!room) return;
-    for (const socket of this.sockets) {
-      if (!socket.attachment?.room || socket.attachment.room !== code) continue;
-      const me = {
-        id: socket.attachment.memberId,
-        isHost: socket.attachment.memberId === room.hostId,
-      };
-      try {
-        socket.send(JSON.stringify({ t: "state", room: serializeRoom(room), me }));
-      } catch {
-        /* kapanmış soket */
-      }
-    }
-  }
-
-  sendToMember(code, memberId, payload) {
-    for (const socket of this.sockets) {
-      if (!socket.attachment?.room || socket.attachment.room !== code) continue;
-      if (socket.attachment.memberId !== memberId) continue;
-      try {
-        socket.send(JSON.stringify(payload));
-      } catch {
-        /* yoksay */
-      }
-    }
-  }
-
-  async handleMessage(socket, raw) {
-    let message;
-    try {
-      message = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    const rid = message.rid;
-    const member = message.me || {};
-    const memberId = String(member.id || "");
-    const username = String(member.username || "İzleyici").slice(0, 24);
-    const info = message.info || {};
-    const fail = (text) => {
-      try {
-        socket.send(JSON.stringify({ t: "error", rid, error: text }));
-      } catch {
-        /* yoksay */
-      }
-    };
-
-    if (!memberId) return fail("Kimlik yok.");
-
-    if (message.t === "create") {
-      let code = makeRoomCode();
-      while (this.rooms.has(code)) code = makeRoomCode();
-      const maxMembers = Math.min(MAX_MEMBERS, Math.max(2, Number(message.maxMembers) || MAX_MEMBERS));
-      const room = {
-        code,
-        hostId: memberId,
-        info,
-        maxMembers,
-        playback: { playing: false, position: 0, rate: 1, updatedAt: Date.now() },
-        members: {
-          [memberId]: { username, lastSeen: Date.now(), micOn: false },
-        },
-        messages: [],
-        createdAt: Date.now(),
-      };
-      this.rooms.set(code, room);
-      socket.attachment = { room: code, memberId };
-      await this.persist();
-      socket.send(
-        JSON.stringify({
-          t: "state",
-          rid,
-          room: serializeRoom(room),
-          me: { id: memberId, isHost: true },
-        }),
-      );
-      return;
-    }
-
-    const code = String(message.room || socket.attachment?.room || "");
-    const room = this.rooms.get(code);
-    if (!room) return fail("Oda bulunamadı veya kapatıldı.");
-    socket.attachment = { room: code, memberId };
-
-    if (message.t === "join") {
-      const active = Object.keys(room.members).filter(
-        (id) => Date.now() - room.members[id].lastSeen <= MEMBER_TTL_MS,
-      );
-      if (!room.members[memberId] && active.length >= room.maxMembers) {
-        return fail("Oda dolu (en fazla 10 kişi).");
-      }
-      room.members[memberId] = {
-        username,
-        lastSeen: Date.now(),
-        micOn: Boolean(room.members[memberId]?.micOn),
-      };
-      if (memberId === room.hostId && info.episodeId) room.info = info;
-      await this.persist();
-      this.broadcast(code);
-      return;
-    }
-
-    if (message.t === "heartbeat") {
-      if (!room.members[memberId]) return fail("Oda üyesi değilsin.");
-      room.members[memberId].lastSeen = Date.now();
-      room.members[memberId].micOn = Boolean(message.micOn);
-      if (memberId === room.hostId) {
-        room.playback = {
-          playing: Boolean(message.playing),
-          position: Number(message.position) || 0,
-          rate: Number(message.rate) || 1,
-          updatedAt: Date.now(),
-        };
-      }
-      this.broadcast(code);
-      return;
-    }
-
-    // Sesli sohbet sinyalleşmesi: WebRTC teklif/cevap/ICE iletimi.
-    // Ses trafiği sunucudan geçmez; doğrudan cihazlar arasında akar.
-    if (message.t === "signal") {
-      if (!room.members[memberId]) return fail("Oda üyesi değilsin.");
-      const target = String(message.target || "");
-      if (!target || target === memberId) return;
-      this.sendToMember(code, target, {
-        t: "signal",
-        from: memberId,
-        data: message.data,
-      });
-      return;
-    }
-
-    if (message.t === "say") {
-      if (!room.members[memberId]) return fail("Oda üyesi değilsin.");
-      const text = String(message.text || "").trim().slice(0, MESSAGE_MAX_LENGTH);
-      if (!text) return;
-      room.messages.push({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        userId: memberId,
-        username,
-        avatar: "",
-        text,
-        at: Date.now(),
-      });
-      if (room.messages.length > MAX_MESSAGES) room.messages = room.messages.slice(-MAX_MESSAGES);
-      await this.persist();
-      this.broadcast(code);
-      return;
-    }
-
-    if (message.t === "leave") {
-      delete room.members[memberId];
-      if (memberId === room.hostId) {
-        this.rooms.delete(code);
-        this.broadcastClosed(code);
-      } else {
-        this.broadcast(code);
-      }
-      await this.persist();
-      return;
-    }
-
-    if (message.t === "close") {
-      if (memberId !== room.hostId) return fail("Yalnızca oda sahibi kapatabilir.");
-      this.rooms.delete(code);
-      this.broadcastClosed(code);
-      await this.persist();
-      return;
-    }
-  }
-
-  broadcastClosed(code) {
-    for (const socket of this.sockets) {
-      if (!socket.attachment?.room || socket.attachment.room !== code) continue;
-      try {
-        socket.send(JSON.stringify({ t: "error", error: "Oda kapatıldı." }));
-      } catch {
-        /* yoksay */
-      }
-    }
-  }
-
-  async fetch(request) {
-    if (request.headers.get("Upgrade") !== "websocket") {
-      return new Response("CodAnime ortak izleme sunucusu", { status: 200, headers: CORS_HEADERS });
-    }
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
-    server.accept();
-    this.sockets.add(server);
-
-    server.addEventListener("message", (event) => {
-      void this.handleMessage(server, event.data);
-    });
-    const drop = () => {
-      this.sockets.delete(server);
-      const attachment = server.attachment;
-      if (!attachment?.room) return;
-      const room = this.rooms.get(attachment.room);
-      if (!room) return;
-      if (room.members[attachment.memberId]) {
-        delete room.members[attachment.memberId];
-        if (attachment.memberId === room.hostId) {
-          this.rooms.delete(attachment.room);
-          this.broadcastClosed(attachment.room);
-        } else {
-          this.broadcast(attachment.room);
-        }
-        void this.persist();
-      }
-    };
-    server.addEventListener("close", drop);
-    server.addEventListener("error", drop);
-
-    return new Response(null, { status: 101, webSocket: client });
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* ANA YÖNLENDİRİCİ                                                   */
-/* ------------------------------------------------------------------ */
-
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
-
-    if (url.pathname === "/health") {
-      return jsonResponse({
-        ok: true,
-        features: ["proxy", "party", "voice-signal", "transfer"],
-        d1: Boolean(env.DB),
-        party: Boolean(env.PARTY_ROOM),
-      });
-    }
-
-    if (url.pathname === "/transfer" || url.pathname.startsWith("/transfer/")) {
-      return handleTransfer(request, env);
-    }
-
-    if (url.pathname === "/room") {
-      if (!env.PARTY_ROOM) {
-        return new Response("PARTY_ROOM Durable Object bağı tanımlı değil.", { status: 500 });
-      }
-      const id = env.PARTY_ROOM.idFromName("global");
-      return env.PARTY_ROOM.get(id).fetch(request);
-    }
-
-    if (url.pathname === "/" || url.pathname === "/proxy") {
-      if (request.method !== "GET") {
-        return new Response("Method not allowed", { status: 405, headers: CORS_HEADERS });
-      }
-      return handleProxy(request, ctx);
-    }
-
-    // HLS manifestleri /proxy?url=... biçiminde gelir; diğer yardımcı yollar da
-    // aynı proxy işleyicisine düşer (ör. /hls?url=...).
-    if (url.searchParams.has("url")) {
-      if (request.method !== "GET") {
-        return new Response("Method not allowed", { status: 405, headers: CORS_HEADERS });
-      }
-      return handleProxy(request, ctx);
-    }
-
-    return jsonResponse(
-      {
-        ok: true,
-        endpoints: {
-          proxy: "/proxy?url=<m3u8>",
-          party: "wss://<bu-adres>/room",
-          transfer: "POST /transfer, GET /transfer/<KOD>",
-          health: "/health",
-        },
-      },
-      200,
-    );
-  },
-};
