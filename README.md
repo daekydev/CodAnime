@@ -2,9 +2,15 @@
 
 CodAnime, Türkçe anime izleme uygulamasıdır. Reklamsız, hızlı ve modern bir oynatıcı sunar. Site sürümü tanıtım içindir; bölümler uygulamada izlenir.
 
-**Sürüm:** 1.0.1
+**Sürüm:** 1.0.4
 
 ## Özellikler
+
+- **En iyi özelliği uygulamada tamamen anonim olmanız konuyu biraz açalım:**
+- Hiçbir hesap gerektirmez
+- Abonelik ücreti yok
+- Çalışan tüm özellikler hiçbir logger/takip kodu barındırmadan yerel olarak cihazınızda çalışır dilerseniz kendi güvendiğiniz Antivirüs tarzı programlara taratma yapabilirsiniz.
+- aşağıda ise uygulama içi özellikler bulunuyor dilerseniz okuyun keyfinize kalmış
 
 - Reklamsız ve kesintisiz izleme
 - 4K Upscale 60/90/120/144 FPS FRAME GEN Teknolojisi ile yeni nesil bir video deneyimi
@@ -17,12 +23,12 @@ CodAnime, Türkçe anime izleme uygulamasıdır. Reklamsız, hızlı ve modern b
 - İzleme geçmişi ve "izlemeye devam et"
 - Listeler: oluşturma, düzenleme, içe/dışa aktarma
 - Anime sayfasından paylaşım kartı ve `codanime://` bağlantısı
-- Ortak izleme (WebSocket ile senkron oynatma)
-- Cihazlar arası yedek ve aktarım kodu
+- Ortak izleme (Proxy kurulumu gerektirir kurulum aşağıda)
+- Cihazlar arası dilediğiniz gibi verilerinizi kolayca uçtan uca şifreleme ile aktarın(listeleriniz izleme geçmişiniz vb.)
 - Çevrim dışı önbellek (son izlenen bölümler)
-- Android, iOS, Windows, macOS ve Linux desteği
+- Android, IOS, Windows, macOS ve Linux desteği
 - Üstelik tamamı doğrudan cihazının içinde çalışıyor kapanma sorunu olmadan istediğin yerde dilediğin kadar izle
-- 5000+ Türkçe altyazılı anime 80000+ 4K kalite böl8m
+- 5000+ Türkçe altyazılı anime 80000+ 4K kalitede bölüm
 
 ## Kurulum
 
