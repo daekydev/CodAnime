@@ -1,11 +1,14 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "codanime-vekil-sunucu",
+  "name": "codanime-worker",
   "main": "codanime-worker.js",
   "compatibility_date": "2026-12-01",
   "observability": {
     "enabled": true
   },
+  // Ortak izleme odaları ve sesli sohbet sinyalleşmesi için Durable Object.
+  // D1 bağı gerekmez; cihazlar arası hızlı aktarım d1.codanime.net üzerinden
+  // çalışır. (d1.codanime.net kendi kurulumunda ayrıca DB D1 bağı vardır.)
   "durable_objects": {
     "bindings": [
       {
