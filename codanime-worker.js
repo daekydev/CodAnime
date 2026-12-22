@@ -18,6 +18,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "*",
+  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
   "Access-Control-Allow-Private-Network": "true",
 };
 
@@ -91,7 +92,7 @@ function decryptFlixManifest(rawBuffer, playlistKey) {
   return trimmed;
 }
 
-function unwrapFlixImageSegment(rawBuffer) {
+function unwrapFlixImageSegment(rawBuffer, skipXor = false) {
   const bytes = new Uint8Array(rawBuffer);
   let offset = 0;
   let needsXor = false;
@@ -117,7 +118,9 @@ function unwrapFlixImageSegment(rawBuffer) {
   if (!offset) return { body: bytes, unwrapped: false };
 
   const out = bytes.slice(offset);
-  if (needsXor) {
+  // AES-128 şifreli parçada başlık atılır, XOR uygulanmaz; aksi halde
+  // hls.js şifreyi çözemez ve parça bozulur.
+  if (needsXor && !skipXor) {
     for (let i = 0; i < out.length; i += 1) {
       out[i] ^= FLIX_IMAGE_SEGMENT_XOR_KEY[i % FLIX_IMAGE_SEGMENT_XOR_KEY.length];
     }
@@ -160,18 +163,26 @@ function buildProxyPath(requestUrl) {
 }
 
 function rewriteManifest(manifestText, options) {
-  const { targetUrl, referer, headersParam, playlistKey, proxyPath } = options;
+  const { targetUrl, referer, headersParam, playlistKey, proxyPath, workerOrigin } = options;
   const urlWithoutQuery = targetUrl.split("?")[0];
   const origin = new URL(targetUrl).origin;
+  const manifestOrigin = options.manifestOrigin || origin;
   const baseUrl = urlWithoutQuery.substring(0, urlWithoutQuery.lastIndexOf("/") + 1);
 
-  const buildProxyUrl = (absoluteUrl, includePlaylistKey) => {
+  const manifestEncrypted = /^#EXT-X-KEY:/m.test(manifestText);
+  const buildProxyUrl = (absoluteUrl, includePlaylistKey, encrypted = false) => {
     const params = new URLSearchParams();
     params.set("url", absoluteUrl);
     if (referer) params.set("referer", referer);
     if (headersParam) params.set("headers", headersParam);
     if (includePlaylistKey && playlistKey) params.set("playlist_key", playlistKey);
-    return `${proxyPath}?${params.toString()}`;
+    if (encrypted) params.set("enc", "1");
+    params.set("manifest_origin", manifestOrigin);
+    // Mutlak adres kullan: göreli `/proxy?...` tarayıcıda sayfanın kökenine
+    // (site veya tauri://localhost) çözülür ve video açılmaz. Worker'ın kendi
+    // adresiyle mutlak URL üretmek bu sorunu önler.
+    const base = workerOrigin ? `${workerOrigin}${proxyPath}` : proxyPath;
+    return `${base}?${params.toString()}`;
   };
 
   return manifestText
@@ -205,21 +216,22 @@ function rewriteManifest(manifestText, options) {
 
       const isChildPlaylist =
         segmentUrl.split("?")[0].endsWith(".m3u8") || manifestText.includes("#EXT-X-STREAM-INF");
-      return buildProxyUrl(segmentUrl, isChildPlaylist);
+      return buildProxyUrl(segmentUrl, isChildPlaylist, manifestEncrypted);
     })
     .join("\n");
 }
 
-function cacheKeyRequest(request, targetUrl, referer, headersParam, playlistKey) {
+function cacheKeyRequest(request, targetUrl, referer, headersParam, playlistKey, encParam) {
   const keyUrl = new URL("/__proxy-cache", request.url);
   keyUrl.searchParams.set("url", targetUrl);
   if (referer) keyUrl.searchParams.set("referer", referer);
   if (headersParam) keyUrl.searchParams.set("headers", headersParam);
   if (playlistKey) keyUrl.searchParams.set("playlist_key", playlistKey);
+  if (encParam) keyUrl.searchParams.set("enc", encParam);
   return new Request(keyUrl.toString(), { method: "GET" });
 }
 
-async function fetchUpstream(targetUrl, referer, refererOrigin, customHeaders, extraHeaders) {
+async function fetchUpstream(targetUrl, referer, refererOrigin, customHeaders, extraHeaders, manifestOrigin) {
   const baseHeaders = {
     "User-Agent": BROWSER_UA,
     Accept: "*/*",
@@ -227,17 +239,49 @@ async function fetchUpstream(targetUrl, referer, refererOrigin, customHeaders, e
     ...customHeaders,
     ...extraHeaders,
   };
+  // customHeaders içinden Referer/Origin çıkar: aday listesi bunları kendisi ayarlar.
+  delete baseHeaders.Referer;
+  delete baseHeaders.referer;
+  delete baseHeaders.Origin;
+  delete baseHeaders.origin;
 
   const targetOrigin = new URL(targetUrl).origin;
-  const attempts = [
-    {
+  const targetHost = new URL(targetUrl).hostname.toLowerCase();
+
+  // Referer adayları: sağlanan, manifest kökeni, özel başlıklar, fernbucket için
+  // bilinen CDN kökenleri, hedefin kendi kökeni ve sağlayıcı kökeni.
+  const candidates = [];
+  const addCandidate = (value) => {
+    const trimmed = String(value || "").trim();
+    if (!trimmed) return;
+    if (!candidates.includes(trimmed)) candidates.push(trimmed);
+  };
+  addCandidate(referer);
+  addCandidate(manifestOrigin);
+  addCandidate(customHeaders.Referer || customHeaders.referer);
+  if (targetHost.includes("fernbucket")) {
+    addCandidate("https://fetch8.flixcloud.cc/");
+    addCandidate("https://flixcloud.cc/");
+  }
+  addCandidate(`${targetOrigin}/`);
+  addCandidate("https://reanime.cz/");
+
+  const attempts = [];
+  for (const candidate of candidates) {
+    let origin = targetOrigin;
+    try {
+      origin = new URL(candidate).origin;
+    } catch {
+      origin = targetOrigin;
+    }
+    attempts.push({
       ...baseHeaders,
-      Referer: referer,
-      Origin: customHeaders.Origin || customHeaders.origin || refererOrigin,
-    },
-    { ...baseHeaders },
-    { ...baseHeaders, Referer: `${targetOrigin}/`, Origin: targetOrigin },
-  ];
+      Referer: candidate,
+      Origin: origin,
+    });
+  }
+  // Referer'sız deneme (bazı CDN'ler referer'sız da çalışır).
+  attempts.push({ ...baseHeaders });
 
   let response = null;
   for (const headers of attempts) {
@@ -278,8 +322,10 @@ async function handleProxy(request, ctx) {
   }
 
   const refererParam = searchParams.get("referer") || "";
+  const manifestOriginParam = searchParams.get("manifest_origin") || "";
   const headersParam = searchParams.get("headers") || "";
   const playlistKey = searchParams.get("playlist_key") || "";
+  const encParam = searchParams.get("enc") === "1" ? "1" : "";
 
   let customHeaders = {};
   if (headersParam) {
@@ -310,7 +356,7 @@ async function handleProxy(request, ctx) {
   }
 
   const cache = caches.default;
-  const cacheKey = cacheKeyRequest(request, targetUrl, referer, headersParam, playlistKey);
+  const cacheKey = cacheKeyRequest(request, targetUrl, referer, headersParam, playlistKey, encParam);
   const rangeHeader = request.headers.get("range");
 
   if (!rangeHeader) {
@@ -328,6 +374,7 @@ async function handleProxy(request, ctx) {
       refererOrigin,
       customHeaders,
       rangeHeader ? { Range: rangeHeader } : {},
+      manifestOriginParam,
     );
   } catch (error) {
     return new Response(`Proxy upstream error: ${error?.message || "Unknown"}`, {
@@ -365,6 +412,8 @@ async function handleProxy(request, ctx) {
         headersParam,
         playlistKey,
         proxyPath: buildProxyPath(request.url),
+        workerOrigin: new URL(request.url).origin,
+        manifestOrigin: manifestOriginParam || parsedTarget.origin,
       });
 
       const response = new Response(rewritten, {
@@ -422,7 +471,7 @@ async function handleProxy(request, ctx) {
   }
 
   const rawBuffer = new Uint8Array(await upstream.arrayBuffer());
-  const { body, unwrapped } = unwrapFlixImageSegment(rawBuffer);
+  const { body, unwrapped } = unwrapFlixImageSegment(rawBuffer, encParam === "1");
   const finalContentType = resolveMediaContentType(body, urlWithoutQuery, contentType, unwrapped);
 
   const response = new Response(body, {
@@ -456,6 +505,16 @@ function makeTransferId(length = 10) {
   return id;
 }
 
+/** D1 bağı hangi adla tanımlıysa (DB, D1, ...) onu bulur. */
+function resolveDb(env) {
+  if (!env) return null;
+  if (env.DB && typeof env.DB.prepare === "function") return env.DB;
+  for (const value of Object.values(env)) {
+    if (value && typeof value.prepare === "function") return value;
+  }
+  return null;
+}
+
 let transferTableReady = false;
 
 async function ensureTransferTable(db) {
@@ -469,7 +528,7 @@ async function ensureTransferTable(db) {
 }
 
 async function handleTransfer(request, env) {
-  const db = env.DB;
+  const db = resolveDb(env);
   if (!db) {
     return jsonResponse({ error: "Aktarım bu Worker'da kapalı. Hızlı aktarım d1.codanime.net üzerinden yapılır." }, 404);
   }
@@ -857,11 +916,12 @@ export default {
 
     if (url.pathname === "/health") {
       const features = ["proxy", "party", "voice-signal"];
-      if (env.DB) features.push("transfer");
+      const db = resolveDb(env);
+      if (db) features.push("transfer");
       return jsonResponse({
         ok: true,
         features,
-        d1: Boolean(env.DB),
+        d1: Boolean(db),
         party: Boolean(env.PARTY_ROOM),
       });
     }
@@ -899,7 +959,7 @@ export default {
       party: "wss://<bu-adres>/room",
       health: "/health",
     };
-    if (env.DB) endpoints.transfer = "POST /transfer, GET /transfer/<KOD>";
+    if (resolveDb(env)) endpoints.transfer = "POST /transfer, GET /transfer/<KOD>";
     return jsonResponse({ ok: true, endpoints }, 200);
   },
 };
